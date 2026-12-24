@@ -5530,9 +5530,14 @@ RelationCopyStorageUsingBuffer(RelFileLocator srclocator,
 		memcpy(dstPage, srcPage, BLCKSZ);
 		MarkBufferDirty(dstBuf);
 
-		/* WAL-log the copied page. */
+		/*
+		 * WAL-log the copied page, all of it.  It can be a page of any access
+		 * method and fork, and not every page is empty between pd_lower and
+		 * pd_upper, as the standard layout has it: BRIN's range map, the free
+		 * space map and the visibility map keep their contents there.
+		 */
 		if (use_wal)
-			log_newpage_buffer(dstBuf, true);
+			log_newpage_buffer(dstBuf, false);
 
 		END_CRIT_SECTION();
 
