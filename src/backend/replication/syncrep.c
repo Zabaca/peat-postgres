@@ -124,6 +124,8 @@ static int	cmp_lsn(const void *a, const void *b);
 static bool SyncRepQueueIsOrderedByLSN(int mode);
 #endif
 
+static bool SyncRepWaitsForWalproposer(void);
+
 /*
  * ===========================================================
  * Synchronous Replication functions for normal user backends
@@ -317,6 +319,30 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 		if (QueryCancelPending)
 		{
 			QueryCancelPending = false;
+
+			/*
+			 * Neon: with the walproposer as the synchronous standby, a commit
+			 * that a majority of safekeepers has not confirmed is not
+			 * durable: a new primary elected after this compute is fenced
+			 * would not have it.  Acknowledging it, even with a WARNING,
+			 * makes clients believe their write was saved.  So handle the
+			 * cancel like a termination request: shut off further output so
+			 * that the client gets no success, and let the process die once
+			 * the commit is cleaned up.
+			 */
+			if (SyncRepWaitsForWalproposer())
+			{
+				ereport(WARNING,
+						(errcode(ERRCODE_QUERY_CANCELED),
+						 errmsg("canceling the wait for the safekeepers and terminating connection due to user request"),
+						 errdetail("The transaction has already committed locally, but might not have been confirmed by a majority of safekeepers.")));
+				whereToSendOutput = DestNone;
+				ProcDiePending = true;
+				InterruptPending = true;
+				SyncRepCancelWait();
+				break;
+			}
+
 			ereport(WARNING,
 					(errmsg("canceling wait for synchronous replication due to user request"),
 					 errdetail("The transaction has already committed locally, but might not have been replicated to the standby.")));
@@ -410,6 +436,19 @@ SyncRepCancelWait(void)
 		dlist_delete_thoroughly(&MyProc->syncRepLinks);
 	MyProc->syncRepState = SYNC_REP_NOT_WAITING;
 	LWLockRelease(SyncRepLock);
+}
+
+/*
+ * Neon: is the only synchronous standby the walproposer, which confirms a
+ * commit once a majority of safekeepers has flushed it?
+ * (synchronous_standby_names = 'walproposer', as set by compute_ctl)
+ */
+static bool
+SyncRepWaitsForWalproposer(void)
+{
+	return SyncRepConfig != NULL &&
+		SyncRepConfig->nmembers == 1 &&
+		pg_strcasecmp(SyncRepConfig->member_names, "walproposer") == 0;
 }
 
 void
